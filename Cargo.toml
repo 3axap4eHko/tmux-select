@@ -13,6 +13,7 @@ categories = ["command-line-utilities"]
 
 [dependencies]
 termion = "4.0.6"
+unicode-width = { version = "=0.2.3", default-features = false }
 
 [profile.release]
 lto = "fat"

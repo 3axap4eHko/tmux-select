@@ -265,9 +265,9 @@ impl ControlClient {
 
     pub fn detach(mut self) -> Result<()> {
         drop(self.stdin.take());
-        let mut sink = String::new();
+        let mut sink = Vec::new();
         let drained = loop {
-            match self.reader.read_line(&mut sink) {
+            match self.reader.read_until(b'\n', &mut sink) {
                 Ok(0) => break Ok(()),
                 Ok(_) => sink.clear(),
                 Err(error) => break Err(error),
@@ -283,9 +283,10 @@ impl ControlClient {
 }
 
 fn read_block(reader: &mut impl BufRead) -> Result<Block> {
-    let mut line = String::new();
+    let mut bytes = Vec::new();
     let number = loop {
-        read_line_into(reader, &mut line)?;
+        read_line_into(reader, &mut bytes)?;
+        let line = String::from_utf8_lossy(&bytes);
         if let Some(rest) = line.strip_prefix("%begin ") {
             break command_number(rest).ok_or("malformed %begin line from tmux")?;
         }
@@ -296,7 +297,8 @@ fn read_block(reader: &mut impl BufRead) -> Result<Block> {
     let mut body = String::new();
     let mut first = true;
     loop {
-        read_line_into(reader, &mut line)?;
+        read_line_into(reader, &mut bytes)?;
+        let line = String::from_utf8_lossy(&bytes);
         if let Some(rest) = line.strip_prefix("%end ")
             && command_number(rest) == Some(number)
         {
@@ -315,13 +317,14 @@ fn read_block(reader: &mut impl BufRead) -> Result<Block> {
     }
 }
 
-fn read_line_into(reader: &mut impl BufRead, line: &mut String) -> Result<()> {
+fn read_line_into(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<()> {
     line.clear();
-    if reader.read_line(line)? == 0 {
+    if reader.read_until(b'\n', line)? == 0 {
         return Err("the tmux control client closed its output stream".into());
     }
-    let trimmed = line.trim_end_matches(['\n', '\r']).len();
-    line.truncate(trimmed);
+    while matches!(line.last(), Some(b'\n' | b'\r')) {
+        line.pop();
+    }
     Ok(())
 }
 
@@ -362,12 +365,14 @@ fn parse_pane(line: &str) -> Result<Pane> {
     })
 }
 
-pub fn switch_to(socket: &Path, window_id: &str, pane_id: Option<&str>) -> Result<()> {
+pub fn switch_to(socket: &Path, window_target: &str, pane_id: Option<&str>) -> Result<()> {
     let mut command = Command::new("tmux");
     command.arg("-S").arg(socket);
-    command.args(["select-window", "-t", window_id]);
+    command.args(["select-window", "-t", window_target]);
     if let Some(pane) = pane_id {
-        command.arg(";").args(["select-pane", "-t", pane]);
+        command
+            .arg(";")
+            .args(["select-pane", "-t", &format!("{window_target}.{pane}")]);
     }
     if !command.status()?.success() {
         return Err("tmux failed to switch to the selected window".into());
@@ -379,6 +384,14 @@ pub fn switch_to(socket: &Path, window_id: &str, pane_id: Option<&str>) -> Resul
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    struct FailingRead;
+
+    impl std::io::Read for FailingRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("fixture read failed"))
+        }
+    }
 
     #[test]
     fn rename_context_uses_the_calling_server_even_with_commas_in_its_path() {
@@ -524,6 +537,74 @@ TMUXSELECT_SENTINEL
             Block::Error(message) => assert_eq!(message, "can't find pane: %999"),
             Block::End(_) => panic!("expected an error block"),
         }
+    }
+
+    #[test]
+    fn non_utf8_display_bytes_preserve_pane_fields_and_block_alignment() {
+        let stream = b"%window-renamed @0 invalid\xff\n%begin 1 5 1\r\n%2\x1f@0\x1f12\x1f1\x1f1\x1f3\x1f2776867\x1fbash\x1f/tmp/invalid-\xff\x1fshell\r\n%end 1 5 1\r\n%begin 1 6 1\nvalid \xc3\xa9\n%end 1 6 1\n";
+        let mut reader = Cursor::new(stream);
+        let pane = parse_pane(&body(read_block(&mut reader).unwrap())).unwrap();
+        assert_eq!(pane.pane_id, "%2");
+        assert_eq!(pane.window_index, 12);
+        assert_eq!(pane.pane_pid, 2776867);
+        assert_eq!(pane.label, "/tmp/invalid-\u{fffd}");
+        assert_eq!(pane.window_name, "shell");
+        assert_eq!(body(read_block(&mut reader).unwrap()), "valid \u{e9}");
+    }
+
+    #[test]
+    fn non_utf8_error_text_keeps_error_blocks_as_errors() {
+        let mut reader = Cursor::new(b"%begin 1 5 1\nfailed: invalid-\xff\n%error 1 5 1\n");
+        match read_block(&mut reader).unwrap() {
+            Block::Error(message) => assert_eq!(message, "failed: invalid-\u{fffd}"),
+            Block::End(_) => panic!("expected an error block"),
+        }
+    }
+
+    #[test]
+    fn protocol_and_io_failures_remain_errors() {
+        for stream in [
+            b"%begin 1 invalid 1\n".as_slice(),
+            b"%exit server exited\n",
+            b"%begin 1 5 1\nmissing terminator\n",
+        ] {
+            assert!(read_block(&mut Cursor::new(stream)).is_err());
+        }
+        match read_block(&mut BufReader::new(FailingRead)) {
+            Err(error) => assert_eq!(error.to_string(), "fixture read failed"),
+            Ok(_) => panic!("expected the read error"),
+        }
+    }
+
+    #[test]
+    fn detach_accepts_non_utf8_output() {
+        const CHILD: &str = "TMUX_SELECT_TEST_NON_UTF8_DRAIN";
+        if std::env::var_os(CHILD).is_some() {
+            std::io::stdout()
+                .write_all(b"%window-renamed @0 invalid-\xff\n")
+                .unwrap();
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tmux::tests::detach_accepts_non_utf8_output",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        ControlClient {
+            child,
+            stdin,
+            reader,
+        }
+        .detach()
+        .unwrap();
     }
 
     #[test]

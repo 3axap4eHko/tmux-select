@@ -4,6 +4,343 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REGISTRATION: &str = "@tmux-select-session";
 
+#[test]
+#[ignore = "requires tmux; run with cargo test --test rename -- --include-ignored"]
+fn ctrl_r_keeps_wide_and_combining_text_at_the_visible_cursor() {
+    let server = start_server("tmux.socket");
+    let target = server.read("caller:", "#{pane_id}");
+    let context = server.context();
+    for (prefix, last) in [
+        ("\u{754c}", '\u{754c}'),
+        ("e\u{301}", 'x'),
+        ("\u{2648}\u{fe0e}", 'x'),
+        ("\u{644}\u{627}", 'x'),
+        ("\u{1f469}\u{200d}\u{1f52c}", 'x'),
+    ] {
+        let name = format!("{prefix}{last}");
+        let expected = format!("{prefix}!{last}");
+        let end_cursor = terminal_cursor_after_text(&server, &format!("Rename> {name}"));
+        let inserted_cursor = terminal_cursor_after_text(&server, &format!("Rename> {prefix}!"));
+        let renamed = cli(&["rename", &name], Some(&context), Some(&target));
+        assert!(renamed.status.success(), "{renamed:?}");
+        let driver = server.run(&[
+            "new-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            "caller:",
+            env!("CARGO_BIN_EXE_tmux-select"),
+        ]);
+        server.wait_for(&driver, "Ctrl-R: rename");
+        server.run(&["resize-window", "-t", &driver, "-x", "40", "-y", "15"]);
+        server.run(&["send-keys", "-t", &driver, "C-r"]);
+        server.wait_for(&driver, &format!("Rename> {name}"));
+        assert_eq!(server.read(&driver, "#{cursor_x}:#{cursor_y}"), end_cursor);
+        server.run(&["send-keys", "-t", &driver, "Left"]);
+        server.type_text(&driver, "!");
+        server.wait_for(&driver, &format!("Rename> {expected}"));
+        assert_eq!(
+            server.read(&driver, "#{cursor_x}:#{cursor_y}"),
+            inserted_cursor
+        );
+        server.run(&["send-keys", "-t", &driver, "Enter"]);
+        server.wait_for(&driver, "Ctrl-R: rename");
+        assert_eq!(server.read(&target, "#{window_name}"), expected);
+        server.run(&["send-keys", "-t", &driver, "C-g"]);
+    }
+}
+
+fn terminal_cursor_after_text(server: &Server, text: &str) -> String {
+    let pane = server.run(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "caller:",
+        "/bin/sh",
+        "-c",
+        "printf '%s' \"$1\"; sleep 10",
+        "sh",
+        text,
+    ]);
+    server.wait_for(&pane, text);
+    let cursor = server.read(&pane, "#{cursor_x}:#{cursor_y}");
+    server.run(&["kill-pane", "-t", &pane]);
+    cursor
+}
+
+#[test]
+#[ignore = "requires tmux; run with cargo test --test rename -- --include-ignored"]
+fn ctrl_r_scrolls_long_wide_names_within_terminal_columns() {
+    for (unit, first_visible, end_cursor) in [
+        ("\u{754c}", "", "38:0"),
+        ("\u{644}\u{627}", "\u{627}", "39:0"),
+    ] {
+        check_long_rename_name(unit, first_visible, end_cursor);
+    }
+}
+
+fn check_long_rename_name(unit: &str, first_visible: &str, end_cursor: &str) {
+    let server = start_server("tmux.socket");
+    let target = server.read("caller:", "#{pane_id}");
+    let name = format!("start {} end", unit.repeat(80));
+    let renamed = cli(&["rename", &name], Some(&server.context()), Some(&target));
+    assert!(renamed.status.success(), "{renamed:?}");
+    let driver = server.run(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "caller:",
+        env!("CARGO_BIN_EXE_tmux-select"),
+    ]);
+    server.wait_for(&driver, "Ctrl-R: rename");
+    server.run(&["resize-window", "-t", &driver, "-x", "40", "-y", "15"]);
+    server.run(&["send-keys", "-t", &driver, "C-r"]);
+    server.wait_for(
+        &driver,
+        &format!("Rename> {first_visible}{} end", unit.repeat(13)),
+    );
+    assert_eq!(server.read(&driver, "#{cursor_x}:#{cursor_y}"), end_cursor);
+    let screen = server.run(&["capture-pane", "-p", "-t", &driver]);
+    assert!(
+        screen.lines().nth(2).unwrap_or("").is_empty(),
+        "rename text and help must stay on their own rows"
+    );
+    server.run(&["send-keys", "-t", &driver, "C-Left", "C-Left"]);
+    server.type_text(&driver, "!");
+    server.wait_for(&driver, "Rename> start !");
+    assert_eq!(server.read(&driver, "#{cursor_x}:#{cursor_y}"), "15:0");
+    server.run(&["send-keys", "-t", &driver, "Enter"]);
+    server.wait_for(&driver, "Ctrl-R: rename");
+    assert_eq!(
+        server.read(&target, "#{window_name}"),
+        format!("start !{} end", unit.repeat(80))
+    );
+    server.run(&["send-keys", "-t", &driver, "C-g"]);
+}
+
+fn linked_agent_panes(server: &Server) -> (String, String) {
+    let executable = server.directory.join("claude");
+    std::fs::copy("/bin/sleep", &executable).unwrap();
+    let executable = executable.to_str().unwrap();
+    let working = server.run(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "caller:1",
+        "-n",
+        "zzlinkedzz",
+        executable,
+        "120",
+    ]);
+    let blocked = server.run(&[
+        "split-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &working,
+        executable,
+        "120",
+    ]);
+    for (pane, screen) in [
+        (&working, "* Thinking\u{2026} (1s)"),
+        (&blocked, "Esc to cancel \u{b7} Tab to amend"),
+    ] {
+        server.type_text(pane, screen);
+        server.wait_for(pane, screen);
+    }
+    server.run(&["link-window", "-d", "-s", "caller:1", "-t", "caller:7"]);
+    server.run(&["new-session", "-d", "-s", "other", "sh"]);
+    server.run(&["link-window", "-d", "-s", "caller:1", "-t", "other:3"]);
+    (working, blocked)
+}
+
+#[test]
+#[ignore = "requires tmux; run with cargo test --test rename -- --include-ignored"]
+fn linked_windows_count_each_agent_pane_once() {
+    let server = start_server("tmux.socket");
+    linked_agent_panes(&server);
+    let context = server.context();
+    for args in [vec!["status"], vec!["status", "-t", "$1"]] {
+        let output = cli(&args, Some(&context), None);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "#[push-default]#[fg=green]working: 1#[default] | #[fg=red]blocked: 1#[default]#[pop-default]\n"
+        );
+    }
+    assert_eq!(server.read("caller:", "#{window_index}"), "0");
+    assert_eq!(server.run(&["list-clients"]), "");
+}
+
+#[test]
+#[ignore = "requires tmux; run with cargo test --test rename -- --include-ignored"]
+fn linked_windows_keep_each_navigation_target_and_active_link() {
+    let server = start_server("tmux.socket");
+    let (working, blocked) = linked_agent_panes(&server);
+    for (current, query, expected) in [(7, "", 7), (0, "7:", 7), (0, "1:", 1)] {
+        server.run(&["select-window", "-t", &format!("caller:{current}")]);
+        server.run(&["select-pane", "-t", &format!("caller:1.{working}")]);
+        let driver = server.run(&[
+            "new-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            "caller:2",
+            env!("CARGO_BIN_EXE_tmux-select"),
+        ]);
+        for index in [1, 7] {
+            server.wait_for(
+                &driver,
+                &format!("{index}: zzlinkedzz [claude: working] [claude: blocked]"),
+            );
+        }
+        if !query.is_empty() {
+            server.type_text(&driver, query);
+            server.wait_for(&driver, "1/4");
+        }
+        server.run(&["send-keys", "-t", &driver, "Enter"]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if server.read("caller:", "#{window_index}:#{pane_id}")
+                == format!("{expected}:{blocked}")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "picker did not select the requested window link and blocked pane"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server
+            .run(&["list-panes", "-s", "-t", "caller", "-F", "#{pane_id}"])
+            .lines()
+            .any(|pane| pane == driver)
+        {
+            assert!(Instant::now() < deadline, "picker did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires tmux; run with cargo test --test rename -- --include-ignored"]
+fn linked_windows_refresh_each_row_after_rename() {
+    let server = start_server("tmux.socket");
+    linked_agent_panes(&server);
+    let driver = server.run(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "caller:2",
+        env!("CARGO_BIN_EXE_tmux-select"),
+    ]);
+    server.wait_for(&driver, "Ctrl-R: rename");
+    server.type_text(&driver, "zzlinkedzz");
+    server.wait_for(&driver, "2/4");
+    server.run(&["send-keys", "-t", &driver, "C-r", "C-u"]);
+    server.type_text(&driver, "renamed");
+    server.run(&["send-keys", "-t", &driver, "Enter"]);
+    server.wait_for(&driver, "0/4");
+    server.run(&["send-keys", "-t", &driver, "C-u"]);
+    server.type_text(&driver, "renamed");
+    server.wait_for(&driver, "2/4");
+    for index in [1, 7] {
+        server.wait_for(
+            &driver,
+            &format!("{index}: renamed [claude: working] [claude: blocked]"),
+        );
+        assert_eq!(
+            server.read(&format!("caller:{index}"), "#{window_name}"),
+            "renamed"
+        );
+    }
+    server.run(&["send-keys", "-t", &driver, "C-g"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires tmux; run with cargo test --test rename -- --include-ignored"]
+fn non_utf8_directory_does_not_break_status_or_picker() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let server = start_server("tmux.socket");
+    let directory = server.directory.join(OsStr::from_bytes(b"invalid-\xff"));
+    std::fs::create_dir(&directory).unwrap();
+    let output = Command::new("tmux")
+        .arg("-S")
+        .arg(&server.socket)
+        .args([
+            "new-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            "caller:",
+            "-c",
+        ])
+        .arg(&directory)
+        .arg("sh")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let target = String::from_utf8(output.stdout).unwrap();
+    let target = target.trim();
+    server.run(&["set-option", "-w", "-t", target, "automatic-rename", "on"]);
+
+    let status = cli(&["status"], Some(&server.context()), None);
+    assert!(status.status.success(), "{status:?}");
+    assert_eq!(status.stdout, b"\n");
+    assert!(status.stderr.is_empty(), "{status:?}");
+    assert_eq!(server.read(target, "#{window_active}"), "0");
+
+    let driver = server.run(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "caller:",
+        env!("CARGO_BIN_EXE_tmux-select"),
+    ]);
+    server.wait_for(&driver, &directory.to_string_lossy());
+    server.type_text(&driver, "invalid-");
+    server.wait_for(&driver, "1/3");
+    server.run(&["send-keys", "-t", &driver, "Enter"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.read(target, "#{window_active}") != "1" {
+        assert!(
+            Instant::now() < deadline,
+            "picker did not select the directory pane"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.run(&["list-clients"]), "");
+}
+
 fn cli(args: &[&str], tmux: Option<&str>, pane: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tmux-select"));
     command
@@ -27,9 +364,53 @@ fn assert_error(output: Output, expected: &str) {
 }
 
 #[test]
+fn cli_prints_help_and_version_without_tmux_context() {
+    for flag in ["-h", "--help"] {
+        let output = cli(&[flag], None, None);
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.starts_with("tmux-select - "), "{help}");
+        for section in [
+            "USAGE:",
+            "COMMANDS:",
+            "OPTIONS:",
+            "PICKER KEYS:",
+            "ENVIRONMENT:",
+        ] {
+            assert!(help.contains(section), "{help} lacks {section}");
+        }
+        for command in [
+            "status [-t",
+            "rename <NAME>",
+            "register <claude|codex>",
+            "resume",
+            "--version",
+        ] {
+            assert!(help.contains(command), "{help} lacks {command}");
+        }
+    }
+    for flag in ["-V", "--version"] {
+        let output = cli(&[flag], None, None);
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("tmux-select {}\n", env!("CARGO_PKG_VERSION"))
+        );
+    }
+    let unknown = cli(&["unknown"], None, None);
+    let help = String::from_utf8(cli(&["--help"], None, None).stdout).unwrap();
+    assert_error(unknown, &format!("unknown command \"unknown\"\n\n{help}"));
+    assert_error(
+        cli(&["--help", "extra"], None, None),
+        "--help takes no arguments",
+    );
+}
+
+#[test]
 fn cli_rejects_invalid_arguments_and_missing_context_without_a_terminal() {
     for args in [
-        vec!["unknown"],
         vec!["status", "extra"],
         vec!["rename"],
         vec!["rename", "one", "two"],

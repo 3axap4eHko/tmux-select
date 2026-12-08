@@ -10,6 +10,8 @@ to the pane that is blocked.
 https://github.com/user-attachments/assets/74f50ead-c774-462d-a619-862d38bb2888
 
 It lists the windows of the **current tmux session**, initially in window-index order.
+If a window has links at multiple indexes, each index appears as a separate
+selectable entry. Renaming the shared window updates every linked entry.
 Pick one and it switches to it; if a pane there is blocked, it focuses the
 first blocked pane so you land exactly where input is needed.
 
@@ -53,6 +55,9 @@ satisfies this.
 
 ## Usage
 
+Run `tmux-select --help` for every command, option, picker key and required
+environment variable, and `tmux-select --version` for the installed version.
+
 The picker opens with every window of the current session listed and the active
 window preselected. Type to fuzzy-filter, move with the arrow keys, press Enter
 to switch.
@@ -75,6 +80,8 @@ The executable must be available on the tmux server's PATH.
 ordered as `working: 2 | blocked: 1 | idle: 3`. The output includes tmux styles
 matching the picker: working is green, blocked is red, and idle is yellow.
 Separators and following text retain the surrounding foreground and background.
+Each agent pane contributes one count, even when its window has multiple links.
+Different agents in the same window retain their individual states and counts.
 Zero counts are omitted; no detected agents produces an empty line. Each invocation
 captures fresh states and exits without opening the picker or changing focus.
 tmux refreshes the command output at its status interval. Idle means no recognized working or blocked indicator,
