@@ -1,5 +1,6 @@
 mod agent;
 mod collect;
+mod peer;
 mod picker;
 mod process;
 mod registration;
@@ -39,7 +40,11 @@ COMMANDS:
     rename <NAME>                           Rename the window containing the calling pane
     register <claude|codex> [<SESSION-ID>]  Store the agent conversation ID on the calling pane;
                                             without SESSION-ID, read SessionStart hook JSON from stdin
+    register pi                             Read Pi session metadata from stdin
     resume                                  Resume the conversation stored on the calling pane
+    peer list [--directory <PATH>]          List this window's panes, or match a directory across the server
+    peer inspect <PANE-ID>                  Return the agent session and transcript location as JSON
+    peer send <PANE-ID> --expect <AGENT:ID>   Read message text from stdin and submit it to that session
 
 OPTIONS:
     -h, --help       Print help
@@ -56,8 +61,8 @@ PICKER KEYS:
     Other keys             Type into the filter query
 
 ENVIRONMENT:
-    TMUX         Required by every command; tmux sets it in each pane
-    TMUX_PANE    Required by rename, register and resume
+    TMUX         Required by commands that use the tmux server
+    TMUX_PANE    Required by rename, register, resume and peer
 ";
 
 fn run() -> Result<()> {
@@ -98,11 +103,23 @@ fn run() -> Result<()> {
             let tmux = inherited_tmux()?;
             let pane_id = std::env::var("TMUX_PANE")
                 .map_err(|_| "TMUX_PANE is not set; cannot identify the calling pane")?;
-            let registration = match session_id {
-                Some(session_id) => Registration::new(agent, session_id)?,
-                None => Registration::from_hook(agent, std::io::stdin().lock())?,
-            };
-            tmux::set_pane_registration(&tmux, &pane_id, &registration.value())
+            if let Some(session_id) = session_id {
+                let registration = Registration::new(agent, session_id)?;
+                tmux::set_pane_registration(&tmux, &pane_id, &registration.value())
+            } else {
+                peer::register(
+                    &tmux,
+                    &pane_id,
+                    agent,
+                    registration::read_hook(std::io::stdin().lock())?,
+                )
+            }
+        }
+        CliCommand::Peer(command) => {
+            let tmux = inherited_tmux()?;
+            let pane_id = std::env::var("TMUX_PANE")
+                .map_err(|_| "TMUX_PANE is not set; cannot identify the calling pane")?;
+            peer::run(command, &tmux, &pane_id)
         }
         CliCommand::Resume => {
             let tmux = inherited_tmux()?;
@@ -169,6 +186,7 @@ enum CliCommand {
     Help,
     Version,
     Pick,
+    Peer(peer::PeerCommand),
     Register(AgentKind, Option<String>),
     Resume,
     Rename(String),
@@ -190,12 +208,15 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<CliComman
         }
         return Ok(flag);
     }
+    if command == "peer" {
+        return Ok(CliCommand::Peer(peer::parse_arguments(args)?));
+    }
     if command == "register" {
         let agent = args
             .next()
             .and_then(|value| value.into_string().ok())
             .ok_or("usage: tmux-select register <agent> [<session-id>]")?;
-        let agent = registration::agent_kind(&agent)?;
+        let agent = peer::agent_kind(&agent)?;
         let session_id = args
             .next()
             .map(|value| {
@@ -463,7 +484,7 @@ mod tests {
         );
         for args in [
             vec!["register"],
-            vec!["register", "pi"],
+            vec!["register", "pi", session],
             vec!["register", "codex", ""],
             vec!["register", "codex", "--last"],
             vec!["register", "codex", session, "extra"],

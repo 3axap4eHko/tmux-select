@@ -179,6 +179,14 @@ and extracts its top-level string field named `session_id`. The agent's
 `SessionStart` command hook runs `tmux-select register claude` or
 `tmux-select register codex`; install it as a plugin or configure it manually.
 
+Automatic Codex registration requires a hook from the foreground Codex process
+in the named pane. The shared daemon can give hooks its original terminal's
+environment while it remains a descendant of that terminal's Codex process.
+tmux-select rejects a hook whose process chain passes through a background
+Codex process before writing either registration option.
+The explicit `tmux-select register codex <session-id>` command remains
+available for recording a known session ID for `tmux-select resume`.
+
 This repository is a plugin marketplace for both agents. Each plugin contains only
 that hook, so install the `tmux-select` binary separately and keep it on the
 `PATH` the agent passes to hooks:
@@ -214,8 +222,9 @@ Register again whenever the current conversation changes. The explicit session-I
 form uses its argument; it does not consume hook input. Registration requires a
 complete conversation UUID. Registration requires inherited `TMUX` and
 `TMUX_PANE`, including in the hook form, which fails outside tmux. It stores
-`<agent>:<session-id>` in that pane's `@tmux-select-session` pane option and
-keeps no other state. It does not switch focus, rename the window or change the
+`<agent>:<session-id>` in that pane's `@tmux-select-session` pane option.
+The hook also registers the live process and transcript for peer commands.
+Registration does not switch focus, rename the window or change the
 pane title, and programs changing the title through terminal escape sequences do
 not affect the registration. Inspect it with
 `tmux show-options -p @tmux-select-session`.
@@ -233,6 +242,44 @@ return errors.
 The registration lasts as long as the pane, including `respawn-pane`, and ends
 when the pane or the tmux server exits. Hook settings and installed agent
 configurations are not changed by tmux-select.
+
+### Inspect and message a peer agent
+
+Ask an agent to check the neighboring pane, investigate work in a directory,
+or relay a message. The Codex and Claude plugins include guidance for resolving
+ambiguous requests and asking for approval of drafted messages. Load the Pi
+extension from this checkout with `pi -e ./plugins/pi/register.ts` to register
+Pi sessions and make the same workflow available to Pi.
+
+```sh
+tmux-select peer list
+tmux-select peer list --directory .
+tmux-select peer inspect %7
+printf '%s' 'Please share the failing case.' |
+  tmux-select peer send %7 --expect 'pi:019aabbc-1234-7000-8000-123456789abc'
+```
+
+`peer list` returns JSON for the window containing the calling pane.
+`peer list --directory <path>` includes every window in every session on the
+same tmux server and matches the exact directory after resolving symlinks.
+A linked window contributes each of its panes once. The `self` field identifies
+the calling pane.
+
+`peer inspect` returns the selected agent, its exact session ID and its
+transcript location. For Pi, `leaf_id` identifies the active branch position
+recorded at session start, tree navigation, compaction, and the end of each run.
+Start or resume agents with their hooks enabled to register them for inspection.
+An agent with no saved transcript can appear in the list.
+For a new session that has yet to save messages, inspect returns the registered
+identity with a null transcript location.
+
+`peer send` reads up to 64 KiB of approved UTF-8 conversation text from stdin.
+It accepts tabs and newlines and rejects agent command prefixes and other
+terminal control characters. It submits only to a recognized empty prompt
+in the expected live session. A busy agent, approval prompt,
+existing draft, or changed session produces an error so the caller can let
+the user decide when to retry. A successful command confirms that tmux accepted
+the paste and Enter. Use `peer inspect` to check the conversation afterward.
 
 ### Keys
 

@@ -27,31 +27,13 @@ pub fn agent_kind(name: &str) -> Result<AgentKind> {
 impl Registration {
     pub fn new(agent: AgentKind, session_id: String) -> Result<Self> {
         agent_kind(agent.label())?;
-        if session_id.len() != 36
-            || !session_id.bytes().enumerate().all(|(index, byte)| {
-                if matches!(index, 8 | 13 | 18 | 23) {
-                    byte == b'-'
-                } else {
-                    byte.is_ascii_hexdigit()
-                }
-            })
-        {
-            return Err("session ID must be a complete UUID".into());
-        }
+        validate_session_id(&session_id)?;
         Ok(Self { agent, session_id })
     }
 
+    #[cfg(test)]
     pub fn from_hook(agent: AgentKind, input: impl Read) -> Result<Self> {
-        let mut text = String::new();
-        input.take(MAX_HOOK_BYTES + 1).read_to_string(&mut text)?;
-        if text.len() as u64 > MAX_HOOK_BYTES {
-            return Err("hook input exceeds 1 MiB".into());
-        }
-        let session_id = HookJson {
-            chars: text.chars().peekable(),
-        }
-        .session_id()?;
-        Self::new(agent, session_id)
+        Self::new(agent, read_hook(input)?.session_id)
     }
 
     pub fn from_value(value: &str) -> Result<Self> {
@@ -78,39 +60,90 @@ impl Registration {
     }
 }
 
+pub fn validate_session_id(value: &str) -> Result<()> {
+    if value.len() != 36
+        || !value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+    {
+        return Err("session ID must be a complete UUID".into());
+    }
+    Ok(())
+}
+
+pub struct SessionHook {
+    pub session_id: String,
+    pub transcript_path: Option<String>,
+    pub leaf_id: Option<String>,
+}
+
+pub fn read_hook(input: impl Read) -> Result<SessionHook> {
+    let mut text = String::new();
+    input.take(MAX_HOOK_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_HOOK_BYTES {
+        return Err("hook input exceeds 1 MiB".into());
+    }
+    let [id, transcript_path, leaf_id] =
+        read_string_fields(&text, ["session_id", "transcript_path", "leaf_id"])?;
+    let session_id = id.ok_or("hook input is missing session_id")?;
+    validate_session_id(&session_id)?;
+    Ok(SessionHook {
+        session_id,
+        transcript_path,
+        leaf_id,
+    })
+}
+
+pub fn read_string_fields<const N: usize>(
+    text: &str,
+    names: [&str; N],
+) -> Result<[Option<String>; N]> {
+    let mut json = HookJson {
+        chars: text.chars().peekable(),
+    };
+    json.expect('{')?;
+    let mut fields = [const { None }; N];
+    let mut seen = [false; N];
+    if !json.consume('}') {
+        loop {
+            let key = json.string()?;
+            json.expect(':')?;
+            if let Some(index) = names.iter().position(|&name| name == key) {
+                if seen[index] {
+                    return Err(format!("duplicate {key} field").into());
+                }
+                seen[index] = true;
+                json.whitespace();
+                if json.chars.peek() == Some(&'n') {
+                    json.literal("null")?;
+                } else {
+                    fields[index] = Some(json.string()?);
+                }
+            } else {
+                json.skip_value(0)?;
+            }
+            if json.consume('}') {
+                break;
+            }
+            json.expect(',')?;
+        }
+    }
+    json.whitespace();
+    if json.chars.next().is_some() {
+        return Err("unexpected data after JSON object".into());
+    }
+    Ok(fields)
+}
+
 struct HookJson<'a> {
     chars: Peekable<Chars<'a>>,
 }
 
 impl HookJson<'_> {
-    fn session_id(mut self) -> Result<String> {
-        self.expect('{')?;
-        let mut session_id = None;
-        if !self.consume('}') {
-            loop {
-                let key = self.string()?;
-                self.expect(':')?;
-                if key == "session_id" {
-                    if session_id.is_some() {
-                        return Err("hook input contains duplicate session_id fields".into());
-                    }
-                    session_id = Some(self.string()?);
-                } else {
-                    self.skip_value(0)?;
-                }
-                if self.consume('}') {
-                    break;
-                }
-                self.expect(',')?;
-            }
-        }
-        self.whitespace();
-        if self.chars.next().is_some() {
-            return Err("unexpected data after hook JSON object".into());
-        }
-        session_id.ok_or_else(|| "hook input is missing session_id".into())
-    }
-
     fn skip_value(&mut self, depth: u8) -> Result<()> {
         if depth == 64 {
             return Err("hook JSON nesting exceeds 64 levels".into());

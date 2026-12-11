@@ -49,17 +49,14 @@ pub fn rename_window(tmux: &str, pane_id: &str, name: &str) -> Result<()> {
 }
 
 pub fn set_pane_registration(tmux: &str, pane_id: &str, value: &str) -> Result<()> {
+    set_pane_option(tmux, pane_id, REGISTRATION_OPTION, value)
+}
+
+pub fn set_pane_option(tmux: &str, pane_id: &str, option: &str, value: &str) -> Result<()> {
     run_pane_command(
         tmux,
         pane_id,
-        &[
-            "set-option",
-            "-p",
-            "-t",
-            pane_id,
-            REGISTRATION_OPTION,
-            value,
-        ],
+        &["set-option", "-p", "-t", pane_id, option, value],
     )?;
     Ok(())
 }
@@ -67,18 +64,14 @@ pub fn set_pane_registration(tmux: &str, pane_id: &str, value: &str) -> Result<(
 // A #{@option} format falls back to window, session and global values, so only
 // show-options -p reads the value registered on this pane.
 pub fn pane_registration(tmux: &str, pane_id: &str) -> Result<Option<String>> {
+    pane_option(tmux, pane_id, REGISTRATION_OPTION)
+}
+
+pub fn pane_option(tmux: &str, pane_id: &str, option: &str) -> Result<Option<String>> {
     let value = run_pane_command(
         tmux,
         pane_id,
-        &[
-            "show-options",
-            "-p",
-            "-q",
-            "-v",
-            "-t",
-            pane_id,
-            REGISTRATION_OPTION,
-        ],
+        &["show-options", "-p", "-q", "-v", "-t", pane_id, option],
     )?;
     Ok(Some(value).filter(|value| !value.is_empty()))
 }
@@ -142,11 +135,16 @@ fn run_rename(command: &mut Command) -> Result<String> {
     Ok(name.trim_end_matches('\n').to_owned())
 }
 
-fn pane_socket<'a>(tmux: &'a str, pane_id: &str) -> Result<&'a str> {
+pub fn pane_socket<'a>(tmux: &'a str, pane_id: &str) -> Result<&'a str> {
+    validate_pane_id(pane_id)?;
+    socket_from_tmux_value(tmux)
+}
+
+pub fn validate_pane_id(pane_id: &str) -> Result<()> {
     if !pane_id.strip_prefix('%').is_some_and(is_decimal) {
         return Err("TMUX_PANE must be a pane ID such as %0".into());
     }
-    socket_from_tmux_value(tmux)
+    Ok(())
 }
 
 pub fn socket_from_tmux_value(tmux: &str) -> Result<&str> {

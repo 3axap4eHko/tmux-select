@@ -2,22 +2,58 @@ use std::collections::{HashMap, HashSet};
 
 use crate::agent::{AgentKind, is_qwen_entry_path};
 
-type Parent = HashMap<u32, u32>;
-type Agents = Vec<(u32, AgentKind)>;
+type Parent = HashMap<u32, ProcessParent>;
+type Agents = Vec<AgentProcess>;
+
+struct ProcessParent {
+    pid: u32,
+    background_codex: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct AgentProcess {
+    pub pid: u32,
+    pub kind: AgentKind,
+    pub started: u64,
+}
 
 pub fn classify_panes(pane_pids: &HashSet<u32>) -> HashMap<u32, AgentKind> {
+    pane_agents(pane_pids)
+        .into_iter()
+        .map(|(pane, agent)| (pane, agent.kind))
+        .collect()
+}
+
+pub fn pane_agents(pane_pids: &HashSet<u32>) -> HashMap<u32, AgentProcess> {
+    pane_agents_and_parents(pane_pids).0
+}
+
+pub fn pane_hook_agent(pane_pid: u32) -> Option<AgentProcess> {
+    let (owners, parent) = pane_agents_and_parents(&HashSet::from([pane_pid]));
+    let agent = *owners.get(&pane_pid)?;
+    climb_to_pane(std::process::id(), &HashSet::from([agent.pid]), |pid| {
+        let process = parent.get(&pid)?;
+        // The shared daemon can remain a child of its first terminal client.
+        (!process.background_codex).then_some(process.pid)
+    })?;
+    Some(agent)
+}
+
+fn pane_agents_and_parents(pane_pids: &HashSet<u32>) -> (HashMap<u32, AgentProcess>, Parent) {
     let mut parent: Parent = HashMap::with_capacity(256);
     let mut agents: Agents = Vec::new();
     collect_processes(&mut parent, &mut agents);
 
-    agents.sort_unstable_by_key(|(pid, _)| *pid);
+    agents.sort_unstable_by_key(|agent| agent.pid);
     let mut owners = HashMap::new();
-    for (pid, kind) in agents {
-        if let Some(pane_pid) = climb_to_pane(pid, pane_pids, &parent) {
-            owners.entry(pane_pid).or_insert(kind);
+    for agent in agents {
+        if let Some(pane_pid) = climb_to_pane(agent.pid, pane_pids, |pid| {
+            parent.get(&pid).map(|process| process.pid)
+        }) {
+            owners.entry(pane_pid).or_insert(agent);
         }
     }
-    owners
+    (owners, parent)
 }
 
 #[cfg(target_os = "linux")]
@@ -49,8 +85,15 @@ fn collect_processes(parent: &mut Parent, agents: &mut Agents) {
             continue;
         }
         if let Some(stat) = parse_stat(&String::from_utf8_lossy(&buf)) {
-            parent.insert(pid, stat.ppid);
-            if i64::from(stat.pgrp) != stat.tpgid {
+            let foreground = i64::from(stat.pgrp) == stat.tpgid;
+            parent.insert(
+                pid,
+                ProcessParent {
+                    pid: stat.ppid,
+                    background_codex: !foreground && stat.comm == AgentKind::Codex.label(),
+                },
+            );
+            if !foreground {
                 continue;
             }
             let kind = AgentKind::from_name(stat.comm).or_else(|| {
@@ -63,7 +106,11 @@ fn collect_processes(parent: &mut Parent, agents: &mut Agents) {
                 }
             });
             if let Some(kind) = kind {
-                agents.push((pid, kind));
+                agents.push(AgentProcess {
+                    pid,
+                    kind,
+                    started: stat.started,
+                });
             }
         }
     }
@@ -117,12 +164,29 @@ fn collect_processes(parent: &mut Parent, agents: &mut Agents) {
         }
         let info = unsafe { info.assume_init() };
         let pid = pid as u32;
-        parent.insert(pid, info.pbi_ppid);
-        if info.pbi_pgid != info.e_tpgid {
+        let foreground = info.pbi_pgid == info.e_tpgid;
+        parent.insert(
+            pid,
+            ProcessParent {
+                pid: info.pbi_ppid,
+                background_codex: !foreground
+                    && info
+                        .pbi_comm
+                        .iter()
+                        .map(|&byte| byte as u8)
+                        .take_while(|&byte| byte != 0)
+                        .eq(AgentKind::Codex.label().bytes()),
+            },
+        );
+        if !foreground {
             continue;
         }
         if let Some(kind) = classify_foreground(pid, &info.pbi_comm) {
-            agents.push((pid, kind));
+            agents.push(AgentProcess {
+                pid,
+                kind,
+                started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+            });
         }
     }
 }
@@ -184,6 +248,7 @@ struct Stat<'a> {
     ppid: u32,
     pgrp: u32,
     tpgid: i64,
+    started: u64,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -199,21 +264,31 @@ fn parse_stat(stat: &str) -> Option<Stat<'_>> {
     let _session = fields.next()?;
     let _tty_nr = fields.next()?;
     let tpgid = fields.next()?.parse().ok()?;
+    // Short stat fixtures and incomplete process records have no process generation.
+    let started = fields
+        .nth(13)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
     Some(Stat {
         comm,
         ppid,
         pgrp,
         tpgid,
+        started,
     })
 }
 
-fn climb_to_pane(start: u32, pane_pids: &HashSet<u32>, parent: &Parent) -> Option<u32> {
+fn climb_to_pane(
+    start: u32,
+    pane_pids: &HashSet<u32>,
+    parent_pid: impl Fn(u32) -> Option<u32>,
+) -> Option<u32> {
     let mut pid = start;
     for _ in 0..64 {
         if pane_pids.contains(&pid) {
             return Some(pid);
         }
-        let next = *parent.get(&pid)?;
+        let next = parent_pid(pid)?;
         if next == pid || next == 0 {
             return None;
         }
@@ -293,29 +368,37 @@ mod tests {
 
     #[test]
     fn climbs_from_agent_leaf_to_owning_pane() {
-        let parent: Parent = [
+        let parent = HashMap::from([
             (2776949, 2776942),
             (2776942, 2776941),
             (2776941, 2776929),
             (2776929, 2776867),
             (2776867, 1),
-        ]
-        .into();
+        ]);
         let panes: HashSet<u32> = [2776867].into();
-        assert_eq!(climb_to_pane(2776949, &panes, &parent), Some(2776867));
+        assert_eq!(
+            climb_to_pane(2776949, &panes, |pid| parent.get(&pid).copied()),
+            Some(2776867)
+        );
     }
 
     #[test]
     fn climb_returns_none_without_a_pane_ancestor() {
-        let parent: Parent = [(50, 40), (40, 1)].into();
+        let parent = HashMap::from([(50, 40), (40, 1)]);
         let panes: HashSet<u32> = [999].into();
-        assert_eq!(climb_to_pane(50, &panes, &parent), None);
+        assert_eq!(
+            climb_to_pane(50, &panes, |pid| parent.get(&pid).copied()),
+            None
+        );
     }
 
     #[test]
     fn climb_terminates_on_a_cycle() {
-        let parent: Parent = [(10, 20), (20, 10)].into();
+        let parent = HashMap::from([(10, 20), (20, 10)]);
         let panes: HashSet<u32> = [999].into();
-        assert_eq!(climb_to_pane(10, &panes, &parent), None);
+        assert_eq!(
+            climb_to_pane(10, &panes, |pid| parent.get(&pid).copied()),
+            None
+        );
     }
 }

@@ -537,6 +537,242 @@ impl Server {
     }
 }
 
+#[test]
+#[ignore = "requires tmux"]
+fn peer_lists_only_the_calling_window_or_one_exact_directory_across_the_server() {
+    let server = start_server("peer-list");
+    let target = server.directory.join("directory with spaces");
+    let alias = server.directory.join("alias");
+    let child = target.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let caller = server.run(&["display-message", "-p", "#{pane_id}"]);
+    let neighbor = server.run(&[
+        "split-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &caller,
+        "-c",
+        target.to_str().unwrap(),
+        "sh",
+    ]);
+    let other = server.run(&[
+        "new-window",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-c",
+        child.to_str().unwrap(),
+        "sh",
+    ]);
+    let remote = server.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "unattached",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-c",
+        alias.to_str().unwrap(),
+        "sh",
+    ]);
+    server.run(&["link-window", "-s", "unattached:0", "-t", "caller:7"]);
+    let context = server.context();
+    let list = |args: &[&str]| {
+        let output = cli(args, Some(&context), Some(&caller));
+        assert!(
+            output.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let pane = |id: &str| format!("\"pane_id\":\"{id}\"");
+    let local = list(&["peer", "list"]);
+    assert!(local.contains(&pane(&caller)));
+    assert!(local.contains(&pane(&neighbor)));
+    assert!(!local.contains(&pane(&other)));
+    assert!(!local.contains(&pane(&remote)));
+    let directory = list(&["peer", "list", "--directory", alias.to_str().unwrap()]);
+    assert!(!directory.contains(&pane(&caller)));
+    assert!(directory.contains(&pane(&neighbor)));
+    assert!(!directory.contains(&pane(&other)));
+    assert_eq!(directory.matches(&pane(&remote)).count(), 1);
+}
+
+#[test]
+#[ignore = "requires tmux, rustc and stty"]
+fn peer_inspects_and_submits_to_the_exact_registered_process() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    const SESSION: &str = "019aabbc-1234-7000-8000-123456789abc";
+    let server = start_server("peer-send");
+    let caller = server.run(&["display-message", "-p", "#{pane_id}"]);
+    let context = server.context();
+    let source = server.directory.join("peer_agent.rs");
+    let binary = server.directory.join("pi");
+    let transcript = server.directory.join("conversation.jsonl");
+    let received = server.directory.join("received");
+    std::fs::write(&source, r#"
+use std::{io::{Read, Write}, process::Command};
+fn main() {
+    let path = std::env::args_os().nth(1).unwrap();
+    assert!(Command::new("stty").args(["raw", "-echo"]).status().unwrap().success());
+    print!("\x1b[?2004h\x1b[2J\x1b[H\u{2500}\u{2500}\u{2500}\r\n\r\n\u{2500}\u{2500}\u{2500}\x1b[2;1H");
+    std::io::stdout().flush().unwrap();
+    let mut input = std::io::stdin().lock();
+    let mut contents = Vec::new();
+    loop {
+        let mut byte = [0];
+        input.read_exact(&mut byte).unwrap();
+        contents.push(byte[0]);
+        std::fs::write(&path, &contents).unwrap();
+        if byte[0] == b'X' && contents.len() == 1 {
+            print!("draft\x1b[2;1H");
+            std::io::stdout().flush().unwrap();
+        }
+        if byte[0] == b'Y' && contents.len() == 2 {
+            print!("\x1b[2K");
+            std::io::stdout().flush().unwrap();
+        }
+        if byte[0] == b'\r' {
+            println!("received");
+        }
+    }
+}
+"#).unwrap();
+    assert!(
+        Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let peer = server.run(&[
+        "split-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &caller,
+        binary.to_str().unwrap(),
+        received.to_str().unwrap(),
+    ]);
+    server.wait_for(&peer, "\u{2500}\u{2500}\u{2500}");
+    let mut register = Command::new(env!("CARGO_BIN_EXE_tmux-select"))
+        .args(["register", "pi"])
+        .env("TMUX", &context)
+        .env("TMUX_PANE", &peer)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(
+        register.stdin.take().unwrap(),
+        "{{\"session_id\":\"{SESSION}\",\"transcript_path\":\"{}\",\"leaf_id\":\"leaf-2\"}}",
+        transcript.display(),
+    )
+    .unwrap();
+    let saved = register.wait_with_output().unwrap();
+    assert!(
+        saved.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let empty = cli(&["peer", "inspect", &peer], Some(&context), Some(&caller));
+    assert!(empty.status.success());
+    assert!(
+        String::from_utf8(empty.stdout)
+            .unwrap()
+            .contains("\"transcript_path\":null")
+    );
+    std::fs::write(&transcript, "{\"type\":\"session\"}\n").unwrap();
+    let inspect = cli(&["peer", "inspect", &peer], Some(&context), Some(&caller));
+    assert!(
+        inspect.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let info = String::from_utf8(inspect.stdout).unwrap();
+    assert!(info.contains(&format!("\"session_id\":\"{SESSION}\"")));
+    assert!(info.contains("\"leaf_id\":\"leaf-2\""));
+    assert!(info.contains(transcript.to_str().unwrap()));
+    let send = |expected: &str, text: &str| {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_tmux-select"))
+            .args(["peer", "send", &peer, "--expect", expected])
+            .env("TMUX", &context)
+            .env("TMUX_PANE", &caller)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        process.wait_with_output().unwrap()
+    };
+    let expected = format!("pi:{SESSION}");
+    assert_error(
+        send(&format!("claude:{SESSION}"), "wrong recipient"),
+        "no longer matches the expected agent session",
+    );
+    assert!(!received.exists());
+    server.type_text(&peer, "X");
+    server.wait_for(&peer, "draft");
+    assert_error(
+        send(&expected, "keep the draft"),
+        "no recognized empty prompt",
+    );
+    assert_eq!(std::fs::read(&received).unwrap(), b"X");
+    server.type_text(&peer, "Y");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server
+        .run(&["capture-pane", "-p", "-t", &peer])
+        .contains("draft")
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let text = "Keep 'quotes', #{formats}, and \u{754c};\nsecond\tline";
+    let output = send(&expected, text);
+    assert!(
+        output.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.wait_for(&peer, "received");
+    assert_eq!(
+        std::fs::read(&received).unwrap(),
+        format!("XY\x1b[200~{text}\x1b[201~\r").as_bytes(),
+    );
+    assert_eq!(server.run(&["display-message", "-p", "#{pane_id}"]), caller);
+    server.run(&[
+        "respawn-pane",
+        "-k",
+        "-t",
+        &peer,
+        binary.to_str().unwrap(),
+        received.to_str().unwrap(),
+    ]);
+    server.wait_for(&peer, "\u{2500}\u{2500}\u{2500}");
+    assert_error(
+        cli(&["peer", "inspect", &peer], Some(&context), Some(&caller)),
+        "earlier agent process",
+    );
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         match Command::new("tmux")
@@ -980,6 +1216,140 @@ fn registration_requires_the_calling_pane_context() {
         cli(&["resume"], Some("/tmp/agents/unused,123,0"), None),
         "TMUX_PANE is not set",
     );
+}
+
+#[test]
+#[ignore = "requires tmux and rustc"]
+fn codex_hook_keeps_a_registration_bound_to_its_own_pane() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    const ORIGINAL: &str = "019aabbc-1234-7000-8000-123456789abc";
+    const FOREIGN: &str = "019aabbc-1234-7000-8000-123456789abd";
+    const PEER_OPTION: &str = "@tmux-select-peer";
+    let server = start_server("codex-hook");
+    let fixture = server.directory.join("codex");
+    let source = fixture.with_extension("rs");
+    std::fs::write(
+        &source,
+        r#"
+use std::{io, io::Write, os::unix::process::CommandExt, process::{Command, Stdio}};
+
+unsafe extern "C" {
+    fn setsid() -> i32;
+}
+
+fn detach(command: &mut Command) {
+    unsafe {
+        command.pre_exec(|| {
+            if setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+fn run_hook(program: &str, session: &str, stale_pane: Option<&str>) -> i32 {
+    let mut hook = Command::new(program);
+    hook.args(["register", "codex"]).stdin(Stdio::piped());
+    if let Some(stale_pane) = stale_pane {
+        hook.env("TMUX_PANE", stale_pane);
+    }
+    detach(&mut hook);
+    let mut hook = hook.spawn().unwrap();
+    write!(hook.stdin.take().unwrap(), "{{\"session_id\":\"{session}\"}}").unwrap();
+    hook.wait().unwrap().code().unwrap()
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let program = args.next().unwrap();
+    let session = args.next().unwrap();
+    match args.next().as_deref() {
+        Some("--daemon") => {
+            println!("daemon hook status {}", run_hook(&program, &session, None));
+            return;
+        }
+        Some("--spawn-daemon") => {
+            println!("hook status {}", run_hook(&program, &session, None));
+            let foreign_session = args.next().unwrap();
+            let mut daemon = Command::new(std::env::current_exe().unwrap());
+            daemon.args([&program, &foreign_session, "--daemon"]);
+            detach(&mut daemon);
+            assert!(daemon.status().unwrap().success());
+        }
+        stale_pane => println!("hook status {}", run_hook(&program, &session, stale_pane)),
+    }
+    std::thread::sleep(std::time::Duration::from_secs(20));
+}
+"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&fixture)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let start = |session: &str, stale_pane: Option<&str>| {
+        let mut args = vec![
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            "caller:0",
+            fixture.to_str().unwrap(),
+            env!("CARGO_BIN_EXE_tmux-select"),
+            session,
+        ];
+        if let Some(stale_pane) = stale_pane {
+            args.push(stale_pane);
+        } else {
+            args.extend(["--spawn-daemon", FOREIGN]);
+        }
+        server.run(&args)
+    };
+    let first = start(ORIGINAL, None);
+    server.wait_for(&first, "daemon hook status");
+    let screen = server.run(&["capture-pane", "-p", "-t", &first]);
+    assert!(
+        screen.lines().any(|line| line == "hook status 0"),
+        "{screen}"
+    );
+    assert!(screen.contains("daemon hook status 1"), "{screen}");
+    let registered = |option: &str| server.run(&["show-options", "-pv", "-t", &first, option]);
+    let original = registered(PEER_OPTION);
+    assert_eq!(registered(REGISTRATION), format!("codex:{ORIGINAL}"));
+    assert!(original.contains(ORIGINAL));
+
+    // The shared server may retain a valid pane ID even though its hook runs elsewhere.
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_tmux-select"))
+        .args(["register", "codex"])
+        .env("TMUX", server.context())
+        .env("TMUX_PANE", &first)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(
+        hook.stdin.take().unwrap(),
+        "{{\"session_id\":\"{FOREIGN}\"}}"
+    )
+    .unwrap();
+    assert_error(
+        hook.wait_with_output().unwrap(),
+        "cannot identify the Codex terminal",
+    );
+    let second = start(FOREIGN, Some(&first));
+    server.wait_for(&second, "hook status 1");
+    assert_eq!(registered(REGISTRATION), format!("codex:{ORIGINAL}"));
+    assert_eq!(registered(PEER_OPTION), original);
 }
 
 #[test]
