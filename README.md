@@ -3,7 +3,7 @@
 An agent-aware tmux window picker. It replaces the usual
 `list-windows | fzf | select-window` binding with a picker that annotates each
 window with the detected state of any AI coding agents (Claude Code, Codex, Kimi
-Code, Pi, OpenCode, Qwen Code, Grok Build, and Muse Code) running in its panes,
+Code, Pi, OpenCode, Qwen Code, Grok Build, Muse Code, and Antigravity CLI) running in its panes,
 so you can see at a glance which window needs your attention and jump straight
 to the pane that is blocked.
 
@@ -308,6 +308,10 @@ refresh them. Renaming updates the window label but keeps the captured states.
 Input requests take precedence over working indicators. A Codex background
 terminal footer alone does not count as working: a completed turn remains idle
 even if a background terminal is still running.
+
+The picker and status line count foreground Antigravity CLI (`agy`) panes
+with or without an interactive prompt. When the screen shows no recognized
+activity or request for input, the pane counts as idle.
 
 ### Filtering by state
 

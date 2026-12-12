@@ -126,6 +126,140 @@ fn check_long_rename_name(unit: &str, first_visible: &str, end_cursor: &str) {
     server.run(&["send-keys", "-t", &driver, "C-g"]);
 }
 
+#[test]
+#[ignore = "requires tmux"]
+fn agy_counts_foreground_panes_and_focuses_the_blocked_link() {
+    let server = start_server("agy.socket");
+    let executable = server.directory.join("agy");
+    std::fs::copy("/bin/sleep", &executable).unwrap();
+    let executable = executable.to_str().unwrap();
+    let pane = server.run(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "caller:1",
+        "-n",
+        "review",
+        executable,
+        "120",
+    ]);
+    let context = server.context();
+    server.type_text(&pane, "Thinking... 12s");
+    server.wait_for(&pane, "Thinking... 12s");
+    let status = || {
+        let result = cli(&["status"], Some(&context), None);
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    assert_eq!(
+        status(),
+        "#[push-default]#[fg=yellow]idle: 1#[default]#[pop-default]\n"
+    );
+    server.type_text(&pane, "\n\u{28fb}  Reading file...");
+    server.wait_for(&pane, "Reading file...");
+    assert_eq!(
+        status(),
+        "#[push-default]#[fg=green]working: 1#[default]#[pop-default]\n"
+    );
+    let divider = "\u{2500}".repeat(40);
+    server.type_text(
+        &pane,
+        &format!("\nDone\n{divider}\n>\n{divider}\n? for shortcuts"),
+    );
+    server.wait_for(&pane, "? for shortcuts");
+    assert_eq!(
+        status(),
+        "#[push-default]#[fg=yellow]idle: 1#[default]#[pop-default]\n"
+    );
+    server.type_text(
+        &pane,
+        &format!(
+            "\n\u{2746}  1/3 steps \u{b7} Reading file...\n  \u{23bf}  \u{2713} Implement\n     \u{25cf} Run tests\n     \u{25cb} Verify\n{divider}\n>\n{divider}\nesc to cancel    auto \u{b7} Gemini"
+        ),
+    );
+    server.wait_for(&pane, "esc to cancel    auto");
+    assert_eq!(
+        status(),
+        "#[push-default]#[fg=green]working: 1#[default]#[pop-default]\n"
+    );
+
+    let blocked = server.run(&[
+        "split-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &pane,
+        executable,
+        "120",
+    ]);
+    server.type_text(&blocked, "  1. Yes, run command\n> 4. No, cancel\n\u{2191}/\u{2193} Navigate \u{b7} tab Amend\nesc to cancel");
+    server.wait_for(&blocked, "esc to cancel");
+    server.run(&["link-window", "-d", "-s", "caller:1", "-t", "caller:7"]);
+    assert_eq!(
+        status(),
+        "#[push-default]#[fg=green]working: 1#[default] | #[fg=red]blocked: 1#[default]#[pop-default]\n"
+    );
+    let peers = cli(&["peer", "list"], Some(&context), Some(&pane));
+    assert!(peers.status.success(), "{peers:?}");
+    assert_eq!(
+        String::from_utf8(peers.stdout)
+            .unwrap()
+            .matches("\"agent\":null")
+            .count(),
+        2
+    );
+
+    let claude = server.directory.join("claude");
+    std::fs::copy("/bin/sleep", &claude).unwrap();
+    let other = server.run(&[
+        "split-window",
+        "-h",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &blocked,
+        claude.to_str().unwrap(),
+        "120",
+    ]);
+    server.type_text(&other, "ready");
+    server.wait_for(&other, "ready");
+    assert_eq!(
+        status(),
+        "#[push-default]#[fg=green]working: 1#[default] | #[fg=red]blocked: 1#[default] | #[fg=yellow]idle: 1#[default]#[pop-default]\n"
+    );
+
+    let driver = server.run(&[
+        "new-window",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "caller:2",
+        env!("CARGO_BIN_EXE_tmux-select"),
+    ]);
+    for index in [1, 7] {
+        server.wait_for(
+            &driver,
+            &format!("{index}: review [agy: working] [agy: blocked] [claude: idle]"),
+        );
+    }
+    server.type_text(&driver, "7: agy");
+    server.wait_for(&driver, "1/4");
+    server.run(&["send-keys", "-t", &driver, "Enter"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.read("caller:", "#{window_index}:#{pane_id}") != format!("7:{blocked}") {
+        assert!(Instant::now() < deadline, "wrong agy pane or window link");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn linked_agent_panes(server: &Server) -> (String, String) {
     let executable = server.directory.join("claude");
     std::fs::copy("/bin/sleep", &executable).unwrap();

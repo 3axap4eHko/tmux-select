@@ -34,7 +34,7 @@ fn read_panes(client: &mut ControlClient, session_id: &str) -> Result<Vec<PaneRe
         } else {
             let kind = agents
                 .get(&pane.pane_pid)
-                .copied()
+                .map(|process| process.kind)
                 .or_else(|| AgentKind::from_name(&pane.current_command));
             let agent = match kind {
                 Some(kind) => {

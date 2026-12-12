@@ -1,4 +1,4 @@
-use super::identity::AgentKind;
+use super::menu::has_menu_options;
 
 const CLAUDE_SPINNER: [char; 7] = ['·', '✢', '✳', '✶', '✻', '✽', '*'];
 const KIMI_MOON_SPINNER: [char; 8] = ['🌑', '🌒', '🌓', '🌔', '🌕', '🌖', '🌗', '🌘'];
@@ -18,30 +18,68 @@ const KIMI_SWARM_ACTIVITY: [&str; 5] = [
     "Rate limited...",
 ];
 
-pub(crate) fn is_working(kind: AgentKind, line: &str) -> bool {
-    match kind {
-        AgentKind::Claude => {
-            let head = line.trim_start();
-            (head.starts_with(CLAUDE_SPINNER) && head.contains("… (")) || head.starts_with('◯')
-        }
-        AgentKind::Codex => line.contains("to interrupt)"),
-        AgentKind::Kimi => kimi_is_working(line),
-        AgentKind::Pi => pi_is_working(line),
-        AgentKind::OpenCode => opencode_is_working(line),
-        AgentKind::Qwen => qwen_is_working(line),
-        AgentKind::Grok => grok_is_working(line),
-        AgentKind::Muse => {
-            let head = line.trim();
-            (head.starts_with("\u{25c6} ")
-                || head.starts_with("\u{25c7} ")
-                || head.starts_with("\u{25c8} "))
-                && head.contains(" (")
-                && head.ends_with(" \u{b7} esc to interrupt)")
-        }
-    }
+pub(super) fn claude(line: &str) -> bool {
+    let head = line.trim_start();
+    (head.starts_with(CLAUDE_SPINNER) && head.contains("\u{2026} ("))
+        || head.starts_with('\u{25ef}')
 }
 
-fn pi_is_working(line: &str) -> bool {
+pub(super) fn codex(lines: &[&str]) -> bool {
+    lines.iter().any(|line| line.contains("to interrupt)"))
+        || has_menu_options(lines, "Dismiss and keep waiting", "Learn more")
+}
+
+pub(super) fn muse(line: &str) -> bool {
+    let head = line.trim();
+    (head.starts_with("\u{25c6} ")
+        || head.starts_with("\u{25c7} ")
+        || head.starts_with("\u{25c8} "))
+        && head.contains(" (")
+        && head.ends_with(" \u{b7} esc to interrupt)")
+}
+
+pub(super) fn agy(lines: &[&str], footer: Option<&str>) -> bool {
+    if footer.is_some_and(|line| {
+        line.trim()
+            .strip_prefix("esc to cancel")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("  "))
+    }) {
+        return true;
+    }
+
+    let status = match lines {
+        [.., status, hint] if hint.trim() == "esc to cancel" => status,
+        [.., status] => status,
+        [] => return false,
+    };
+    let mut chars = status.trim_start().chars();
+    if !matches!(chars.next(), Some('\u{2801}'..='\u{28ff}')) {
+        return false;
+    }
+    let text = chars.as_str().trim_start();
+    let Some((action, tail)) = text
+        .split_once("...")
+        .or_else(|| text.split_once('\u{2026}'))
+    else {
+        return false;
+    };
+    if action.is_empty() {
+        return false;
+    }
+    let tail = tail.trim_start().trim_start_matches('(');
+    tail.contains("esc to cancel")
+        || tail
+            .split_whitespace()
+            .next()
+            .is_some_and(|part| is_duration_part(part.trim_end_matches(')')))
+        || (tail.is_empty()
+            && matches!(
+                action,
+                "Thinking" | "Working" | "Reading file" | "Running command" | "Waiting"
+            ))
+}
+
+pub(super) fn pi(line: &str) -> bool {
     let head = line.trim_start();
     let mut chars = head.chars();
     let Some(frame) = chars.next() else {
@@ -59,11 +97,11 @@ fn pi_is_working(line: &str) -> bool {
         || status.starts_with("Summarizing branch...")
 }
 
-fn opencode_is_working(line: &str) -> bool {
+pub(super) fn opencode(line: &str) -> bool {
     line.contains("esc interrupt") || line.contains("esc again to interrupt")
 }
 
-fn qwen_is_working(line: &str) -> bool {
+pub(super) fn qwen(line: &str) -> bool {
     let Some((_, footer)) = line.rsplit_once('(') else {
         return false;
     };
@@ -77,17 +115,17 @@ fn qwen_is_working(line: &str) -> bool {
     let Some(first) = parts.next() else {
         return false;
     };
-    qwen_is_duration_part(first) && parts.all(qwen_is_duration_part)
+    is_duration_part(first) && parts.all(is_duration_part)
 }
 
-fn qwen_is_duration_part(part: &str) -> bool {
+fn is_duration_part(part: &str) -> bool {
     let bytes = part.as_bytes();
     bytes.len() > 1
         && matches!(bytes.last(), Some(b'h' | b'm' | b's'))
         && bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit)
 }
 
-fn grok_is_working(line: &str) -> bool {
+pub(super) fn grok(line: &str) -> bool {
     let head = line.trim_start();
     if head.contains("[stop]")
         || head.contains(" still running")
@@ -123,7 +161,10 @@ fn kimi_is_working(line: &str) -> bool {
     false
 }
 
-pub(crate) fn kimi_has_active_swarm(lines: &[&str]) -> bool {
+pub(super) fn kimi(lines: &[&str]) -> bool {
+    if lines.iter().copied().any(kimi_is_working) {
+        return true;
+    }
     let has_header = lines
         .iter()
         .any(|line| line.trim_start().starts_with("─ Agent Swarm"));

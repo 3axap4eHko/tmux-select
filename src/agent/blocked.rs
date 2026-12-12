@@ -1,24 +1,57 @@
-use super::identity::AgentKind;
 use super::menu::{has_menu_options, numbered_menu_option};
 
-pub(crate) fn is_blocked(kind: AgentKind, line: &str) -> bool {
-    match kind {
-        AgentKind::Claude => line.contains("Esc to cancel") && line.contains('·'),
-        AgentKind::Codex => {
-            line.contains("to submit answer")
-                || line.contains("to submit all")
-                || (line.contains("to confirm or") && line.contains("to cancel"))
-        }
-        AgentKind::Kimi => kimi_is_blocked(line),
-        AgentKind::Pi => pi_is_blocked(line),
-        AgentKind::OpenCode => opencode_is_blocked(line),
-        AgentKind::Qwen => qwen_is_blocked(line),
-        AgentKind::Grok => grok_is_blocked(line),
-        AgentKind::Muse => line.trim() == "Use Up/Down or 1/2, then Enter. Esc quits.",
-    }
+pub(super) fn claude(line: &str) -> bool {
+    line.contains("Esc to cancel") && line.contains('\u{b7}')
 }
 
-pub(crate) fn muse_is_blocked(lines: &[&str]) -> bool {
+pub(super) fn codex(lines: &[&str]) -> bool {
+    lines.iter().any(|line| {
+        line.contains("to submit answer")
+            || line.contains("to submit all")
+            || (line.contains("to confirm or") && line.contains("to cancel"))
+    }) || has_menu_options(
+        lines,
+        "Keep current model",
+        "Keep current model (never show again)",
+    )
+}
+
+pub(super) fn agy(lines: &[&str]) -> bool {
+    for (index, line) in lines.iter().enumerate() {
+        let hint = line.trim().trim_start_matches('\u{2503}').trim();
+        if hint.starts_with("ctrl+k ")
+            && hint.ends_with("alt+j manage")
+            && (hint.contains(" approve ") || hint.contains(" answer "))
+        {
+            return true;
+        }
+        if !hint.starts_with("\u{2191}/\u{2193} Navigate") {
+            continue;
+        }
+        let hints = lines
+            .iter()
+            .skip(index)
+            .take(3)
+            .map(|row| row.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if hints.contains("tab Amend")
+            || (hints.contains("esc Skip")
+                && (hints.contains("enter Submit") || hints.contains("enter Select")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn muse(lines: &[&str]) -> bool {
+    if lines
+        .iter()
+        .any(|line| line.trim() == "Use Up/Down or 1/2, then Enter. Esc quits.")
+    {
+        return true;
+    }
     let question = lines
         .iter()
         .position(|line| {
@@ -50,7 +83,7 @@ pub(crate) fn muse_is_blocked(lines: &[&str]) -> bool {
         && options.any(|option| option.starts_with("No, and tell Muse Code "))
 }
 
-fn pi_is_blocked(line: &str) -> bool {
+pub(super) fn pi(line: &str) -> bool {
     let head = line.trim();
     (head.starts_with("\u{2191}\u{2193} navigate")
         && head.contains(" select")
@@ -63,7 +96,7 @@ fn pi_is_blocked(line: &str) -> bool {
             .is_some_and(|(_, hint)| hint.ends_with(" external editor"))
 }
 
-fn opencode_is_blocked(line: &str) -> bool {
+pub(super) fn opencode(line: &str) -> bool {
     let head = line.trim();
     head.contains("Permission required")
         || head.contains("Reject permission")
@@ -71,7 +104,7 @@ fn opencode_is_blocked(line: &str) -> bool {
         || (head.contains("enter ") && head.contains("esc dismiss"))
 }
 
-fn qwen_is_blocked(line: &str) -> bool {
+pub(super) fn qwen(line: &str) -> bool {
     line.contains("No, suggest changes (esc)")
         || line.contains("No, keep planning (esc)")
         || line.contains("Save and close external editor to continue")
@@ -81,7 +114,7 @@ fn qwen_is_blocked(line: &str) -> bool {
         || (line.contains("Enter: Confirm") && line.contains("Esc: Cancel"))
 }
 
-fn grok_is_blocked(line: &str) -> bool {
+pub(super) fn grok(line: &str) -> bool {
     let head = line.trim_start();
     let waiting_diamond = head.starts_with('\u{25c6}') || head.starts_with('\u{2666}');
     (waiting_diamond && head.contains("[stop]"))
@@ -91,7 +124,7 @@ fn grok_is_blocked(line: &str) -> bool {
         || (head.contains("next answer") && head.contains("dismiss"))
 }
 
-fn kimi_is_blocked(line: &str) -> bool {
+pub(super) fn kimi(line: &str) -> bool {
     let head = line.trim();
     (head.starts_with("↑/↓ select · ") && head.contains(" choose · ↵ confirm"))
         || head == "Type feedback · ↵ submit."
@@ -104,9 +137,9 @@ fn kimi_is_blocked(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::agent::{AgentKind, AgentState, match_state};
     use super::super::state::MUSE_CAPTURES;
     use super::super::working::claude_frame;
+    use crate::agent::{AgentKind, AgentState, match_state};
 
     #[test]
     fn claude_selection_prompt_is_blocked() {

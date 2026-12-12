@@ -31,11 +31,6 @@ impl Registration {
         Ok(Self { agent, session_id })
     }
 
-    #[cfg(test)]
-    pub fn from_hook(agent: AgentKind, input: impl Read) -> Result<Self> {
-        Self::new(agent, read_hook(input)?.session_id)
-    }
-
     pub fn from_value(value: &str) -> Result<Self> {
         let (agent, session_id) = value
             .split_once(':')
@@ -87,56 +82,63 @@ pub fn read_hook(input: impl Read) -> Result<SessionHook> {
     if text.len() as u64 > MAX_HOOK_BYTES {
         return Err("hook input exceeds 1 MiB".into());
     }
-    let [id, transcript_path, leaf_id] =
-        read_string_fields(&text, ["session_id", "transcript_path", "leaf_id"])?;
-    let session_id = id.ok_or("hook input is missing session_id")?;
-    validate_session_id(&session_id)?;
-    Ok(SessionHook {
-        session_id,
-        transcript_path,
-        leaf_id,
-    })
+    SessionHook::parse(&text)
 }
 
-pub fn read_string_fields<const N: usize>(
-    text: &str,
-    names: [&str; N],
-) -> Result<[Option<String>; N]> {
-    let mut json = HookJson {
-        chars: text.chars().peekable(),
-    };
-    json.expect('{')?;
-    let mut fields = [const { None }; N];
-    let mut seen = [false; N];
-    if !json.consume('}') {
-        loop {
-            let key = json.string()?;
-            json.expect(':')?;
-            if let Some(index) = names.iter().position(|&name| name == key) {
-                if seen[index] {
-                    return Err(format!("duplicate {key} field").into());
-                }
-                seen[index] = true;
-                json.whitespace();
-                if json.chars.peek() == Some(&'n') {
-                    json.literal("null")?;
+impl SessionHook {
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut json = HookJson {
+            chars: text.chars().peekable(),
+        };
+        let mut session_id = None;
+        let mut transcript_path = None;
+        let mut leaf_id = None;
+        json.expect('{')?;
+        if !json.consume('}') {
+            loop {
+                let key = json.string()?;
+                json.expect(':')?;
+                let field = match key.as_str() {
+                    "session_id" => Some(&mut session_id),
+                    "transcript_path" => Some(&mut transcript_path),
+                    "leaf_id" => Some(&mut leaf_id),
+                    _ => None,
+                };
+                if let Some(field) = field {
+                    if field.is_some() {
+                        return Err(format!("duplicate {key} field").into());
+                    }
+                    // An explicit null still counts as a field for duplicate detection.
+                    json.whitespace();
+                    *field = Some(if json.chars.peek() == Some(&'n') {
+                        json.literal("null")?;
+                        None
+                    } else {
+                        Some(json.string()?)
+                    });
                 } else {
-                    fields[index] = Some(json.string()?);
+                    json.skip_value(0)?;
                 }
-            } else {
-                json.skip_value(0)?;
+                if json.consume('}') {
+                    break;
+                }
+                json.expect(',')?;
             }
-            if json.consume('}') {
-                break;
-            }
-            json.expect(',')?;
         }
+        json.whitespace();
+        if json.chars.next().is_some() {
+            return Err("unexpected data after JSON object".into());
+        }
+        let session_id = session_id
+            .flatten()
+            .ok_or("hook input is missing session_id")?;
+        validate_session_id(&session_id)?;
+        Ok(Self {
+            session_id,
+            transcript_path: transcript_path.flatten(),
+            leaf_id: leaf_id.flatten(),
+        })
     }
-    json.whitespace();
-    if json.chars.next().is_some() {
-        return Err("unexpected data after JSON object".into());
-    }
-    Ok(fields)
 }
 
 struct HookJson<'a> {
@@ -346,15 +348,44 @@ mod tests {
         let input = format!(
             r#"{{"cwd":"/tmp/a\\b","nested":{{"session_id":"wrong"}},"values":[true,false,null,-1.25e+2,0,{{}}],"session_id":"{SESSION}","hook_event_name":"SessionStart"}}"#
         );
-        let registration = Registration::from_hook(AgentKind::Codex, input.as_bytes()).unwrap();
-        assert_eq!(registration.session_id, SESSION);
+        let hook = read_hook(input.as_bytes()).unwrap();
+        assert_eq!(hook.session_id, SESSION);
+        assert_eq!(hook.transcript_path, None);
+        assert_eq!(hook.leaf_id, None);
         let escaped = r#"{"session_\u0069d":"\u003019aabbc-1234-7000-8000-123456789abc","other":"\uD83D\uDE00"}"#;
-        assert_eq!(
-            Registration::from_hook(AgentKind::Claude, escaped.as_bytes())
-                .unwrap()
-                .session_id,
-            SESSION
+        assert_eq!(read_hook(escaped.as_bytes()).unwrap().session_id, SESSION);
+    }
+
+    #[test]
+    fn hook_metadata_preserves_named_fields_and_rejects_duplicates_after_null() {
+        let input = format!(
+            r#"{{"leaf_id":"abc","session_id":"{SESSION}","transcript_path":"/tmp/agents/session.jsonl"}}"#
         );
+        let hook = SessionHook::parse(&input).unwrap();
+        assert_eq!(hook.session_id, SESSION);
+        assert_eq!(
+            hook.transcript_path.as_deref(),
+            Some("/tmp/agents/session.jsonl")
+        );
+        assert_eq!(hook.leaf_id.as_deref(), Some("abc"));
+        let input =
+            format!(r#"{{"session_id":"{SESSION}","leaf_id":null,"transcript_path":null}}"#);
+        let hook = SessionHook::parse(&input).unwrap();
+        assert_eq!(hook.leaf_id, None);
+        assert_eq!(hook.transcript_path, None);
+        for key in ["session_id", "transcript_path", "leaf_id"] {
+            let duplicate = input.replacen('{', &format!(r#"{{"{key}":null,"#), 1);
+            assert!(SessionHook::parse(&duplicate).is_err(), "{duplicate}");
+        }
+    }
+
+    #[test]
+    fn hook_input_accepts_exactly_one_mib_and_rejects_larger_input() {
+        let mut input = format!(r#"{{"session_id":"{SESSION}"}}"#).into_bytes();
+        input.resize(MAX_HOOK_BYTES as usize, b' ');
+        assert_eq!(read_hook(input.as_slice()).unwrap().session_id, SESSION);
+        input.push(b' ');
+        assert!(read_hook(input.as_slice()).is_err());
     }
 
     #[test]
@@ -376,10 +407,7 @@ mod tests {
             r#"{"other":1.,"session_id":"019aabbc-1234-7000-8000-123456789abc"}"#,
             r#"{"other":1e,"session_id":"019aabbc-1234-7000-8000-123456789abc"}"#,
         ] {
-            assert!(
-                Registration::from_hook(AgentKind::Codex, input.as_bytes()).is_err(),
-                "{input}"
-            );
+            assert!(read_hook(input.as_bytes()).is_err(), "{input}");
         }
     }
 }

@@ -9,9 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::agent::{AgentKind, AgentState, match_state};
 use crate::process::{AgentProcess, pane_agents, pane_hook_agent};
-use crate::registration::{
-    self, Registration, SessionHook, read_string_fields, validate_session_id,
-};
+use crate::registration::{self, Registration, SessionHook, validate_session_id};
 use crate::tmux::{self, Result};
 
 const PEER_OPTION: &str = "@tmux-select-peer";
@@ -333,6 +331,7 @@ impl Server<'_> {
                         "#{pane_current_command}",
                     ])?;
                     AgentKind::from_name(String::from_utf8_lossy(&command).trim_end_matches('\n'))
+                        .filter(|kind| *kind != AgentKind::Agy)
                 }
                 None => None,
             };
@@ -362,30 +361,20 @@ impl Server<'_> {
             return Ok(None);
         };
         let (token, data) = value.split_once(' ').ok_or("invalid peer registration")?;
-        let [id, transcript_path, leaf_id] =
-            read_string_fields(data, ["session_id", "transcript_path", "leaf_id"])?;
-        let session_id = id.ok_or("peer registration has no session ID")?;
-        validate_session_id(&session_id)?;
+        let hook = SessionHook::parse(data)?;
         let process = process
             .filter(|process| process.started != 0)
             .ok_or("the registered agent process is no longer running")?;
-        if token != session_token(process, &session_id) {
+        if token != session_token(process, &hook.session_id) {
             return Err("peer registration belongs to an earlier agent process or session".into());
         }
         if process.kind != AgentKind::Pi {
-            let expected = Registration::new(process.kind, session_id.clone())?.value();
+            let expected = Registration::new(process.kind, hook.session_id.clone())?.value();
             if tmux::pane_registration(self.context, &pane.id)?.as_deref() != Some(&expected) {
                 return Err("the registered peer session changed".into());
             }
         }
-        Ok(Some((
-            token.to_owned(),
-            SessionHook {
-                session_id,
-                transcript_path,
-                leaf_id,
-            },
-        )))
+        Ok(Some((token.to_owned(), hook)))
     }
 
     fn peer(&self, pane: &str) -> Result<Peer> {

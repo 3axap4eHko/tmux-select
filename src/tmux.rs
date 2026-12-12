@@ -30,7 +30,7 @@ enum Block {
 
 pub struct ControlClient {
     child: Child,
-    stdin: Option<ChildStdin>,
+    stdin: ChildStdin,
     reader: BufReader<ChildStdout>,
 }
 
@@ -208,7 +208,7 @@ impl ControlClient {
             .ok_or("failed to capture control-client stdout")?;
         let mut client = Self {
             child,
-            stdin: Some(stdin),
+            stdin,
             reader: BufReader::new(stdout),
         };
         if let Err(error) = client.synchronize() {
@@ -232,13 +232,9 @@ impl ControlClient {
     }
 
     fn send(&mut self, command: &str) -> Result<()> {
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or("control client already detached")?;
-        stdin.write_all(command.as_bytes())?;
-        stdin.write_all(b"\n")?;
-        stdin.flush()?;
+        self.stdin.write_all(command.as_bytes())?;
+        self.stdin.write_all(b"\n")?;
+        self.stdin.flush()?;
         Ok(())
     }
 
@@ -262,7 +258,7 @@ impl ControlClient {
     }
 
     pub fn detach(mut self) -> Result<()> {
-        drop(self.stdin.take());
+        drop(self.stdin);
         let mut sink = Vec::new();
         let drained = loop {
             match self.reader.read_until(b'\n', &mut sink) {
@@ -594,7 +590,7 @@ TMUXSELECT_SENTINEL
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let stdin = child.stdin.take();
+        let stdin = child.stdin.take().unwrap();
         let reader = BufReader::new(child.stdout.take().unwrap());
         ControlClient {
             child,

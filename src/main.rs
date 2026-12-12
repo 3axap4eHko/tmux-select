@@ -99,40 +99,27 @@ fn run() -> Result<()> {
             let panes = collect_panes(Path::new(tmux::socket_from_tmux_value(&tmux)?), &session)?;
             show_picker(&tmux, &session, panes)
         }
-        CliCommand::Register(agent, session_id) => {
-            let tmux = inherited_tmux()?;
-            let pane_id = std::env::var("TMUX_PANE")
-                .map_err(|_| "TMUX_PANE is not set; cannot identify the calling pane")?;
-            if let Some(session_id) = session_id {
-                let registration = Registration::new(agent, session_id)?;
-                tmux::set_pane_registration(&tmux, &pane_id, &registration.value())
-            } else {
-                peer::register(
-                    &tmux,
-                    &pane_id,
-                    agent,
-                    registration::read_hook(std::io::stdin().lock())?,
-                )
-            }
+        CliCommand::Register(registration) => {
+            let (tmux, pane_id) = inherited_pane()?;
+            tmux::set_pane_registration(&tmux, &pane_id, &registration.value())
+        }
+        CliCommand::RegisterHook(agent) => {
+            let (tmux, pane_id) = inherited_pane()?;
+            let hook = registration::read_hook(std::io::stdin().lock())?;
+            peer::register(&tmux, &pane_id, agent, hook)
         }
         CliCommand::Peer(command) => {
-            let tmux = inherited_tmux()?;
-            let pane_id = std::env::var("TMUX_PANE")
-                .map_err(|_| "TMUX_PANE is not set; cannot identify the calling pane")?;
+            let (tmux, pane_id) = inherited_pane()?;
             peer::run(command, &tmux, &pane_id)
         }
         CliCommand::Resume => {
-            let tmux = inherited_tmux()?;
-            let pane_id = std::env::var("TMUX_PANE")
-                .map_err(|_| "TMUX_PANE is not set; cannot identify the calling pane")?;
+            let (tmux, pane_id) = inherited_pane()?;
             let value = tmux::pane_registration(&tmux, &pane_id)?
                 .ok_or("pane has no tmux-select registration")?;
             match Registration::from_value(&value)?.resume()? {}
         }
         CliCommand::Rename(name) => {
-            let tmux = inherited_tmux()?;
-            let pane_id = std::env::var("TMUX_PANE")
-                .map_err(|_| "TMUX_PANE is not set; cannot identify the calling pane")?;
+            let (tmux, pane_id) = inherited_pane()?;
             tmux::rename_window(&tmux, &pane_id, &name)
         }
     }
@@ -142,15 +129,20 @@ fn inherited_tmux() -> Result<String> {
     Ok(std::env::var("TMUX").map_err(|_| "TMUX is not set; tmux-select must run inside tmux")?)
 }
 
+fn inherited_pane() -> Result<(String, String)> {
+    let tmux = inherited_tmux()?;
+    let pane_id = std::env::var("TMUX_PANE")
+        .map_err(|_| "TMUX_PANE is not set; cannot identify the calling pane")?;
+    Ok((tmux, pane_id))
+}
+
 fn show_picker(tmux: &str, session_id: &str, panes: Vec<PaneReading>) -> Result<()> {
     let mut windows = group_windows(panes);
     let default_index = windows.iter().position(|window| window.active).unwrap_or(0);
 
-    let readings = windows.iter().map(agent_readings).collect::<Vec<_>>();
     let candidates = windows
         .iter()
-        .zip(&readings)
-        .map(|(window, readings)| candidate_for(window, readings, session_id))
+        .map(|window| candidate_for(window, session_id))
         .collect();
     if let Some(target) = picker::pick(candidates, default_index, |index, name| {
         let window_id = windows
@@ -164,10 +156,7 @@ fn show_picker(tmux: &str, session_id: &str, panes: Vec<PaneReading>) -> Result<
             if window.window_id == window_id {
                 window.name.clone_from(&name);
                 window.label.clone_from(&name);
-                let readings = readings
-                    .get(index)
-                    .ok_or("selected window readings are missing")?;
-                replacements.push((index, candidate_for(window, readings, session_id)));
+                replacements.push((index, candidate_for(window, session_id)));
             }
         }
         Ok(replacements)
@@ -187,7 +176,8 @@ enum CliCommand {
     Version,
     Pick,
     Peer(peer::PeerCommand),
-    Register(AgentKind, Option<String>),
+    Register(Registration),
+    RegisterHook(AgentKind),
     Resume,
     Rename(String),
     Status(Option<String>),
@@ -228,10 +218,10 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<CliComman
         if args.next().is_some() {
             return Err("usage: tmux-select register <agent> [<session-id>]".into());
         }
-        if let Some(session_id) = &session_id {
-            Registration::new(agent, session_id.clone())?;
-        }
-        return Ok(CliCommand::Register(agent, session_id));
+        return Ok(match session_id {
+            Some(id) => CliCommand::Register(Registration::new(agent, id)?),
+            None => CliCommand::RegisterHook(agent),
+        });
     }
     if command == "resume" {
         if args.next().is_some() {
@@ -332,54 +322,45 @@ struct Window {
     active: bool,
     name: String,
     label: String,
-    panes: Vec<PaneReading>,
+    agents: Vec<AgentReading>,
 }
 
 struct AgentReading {
     pane_id: String,
+    pane_index: u32,
     label: &'static str,
     state: AgentState,
 }
 
 fn group_windows(panes: Vec<PaneReading>) -> Vec<Window> {
     let mut windows: HashMap<u32, Window> = HashMap::new();
-    for reading in panes {
-        let pane = &reading.pane;
+    for PaneReading { pane, agent } in panes {
         let window = windows.entry(pane.window_index).or_insert_with(|| Window {
-            window_id: pane.window_id.clone(),
+            window_id: pane.window_id,
             window_index: pane.window_index,
             active: pane.window_active,
-            name: pane.window_name.clone(),
+            name: pane.window_name,
             label: String::new(),
-            panes: Vec::new(),
+            agents: Vec::new(),
         });
         if pane.pane_active || window.label.is_empty() {
-            window.label = pane.label.clone();
+            window.label = pane.label;
         }
-        window.panes.push(reading);
+        if let Some((kind, state)) = agent {
+            window.agents.push(AgentReading {
+                pane_id: pane.pane_id,
+                pane_index: pane.pane_index,
+                label: kind.label(),
+                state,
+            });
+        }
     }
     let mut grouped: Vec<Window> = windows.into_values().collect();
     grouped.sort_by_key(|window| window.window_index);
-    grouped
-}
-
-fn agent_readings(window: &Window) -> Vec<AgentReading> {
-    let mut agent_panes: Vec<_> = window
-        .panes
-        .iter()
-        .filter_map(|reading| reading.agent.map(|agent| (&reading.pane, agent)))
-        .collect();
-    agent_panes.sort_by_key(|(pane, _)| pane.pane_index);
-
-    let mut readings = Vec::with_capacity(agent_panes.len());
-    for (pane, (kind, state)) in agent_panes {
-        readings.push(AgentReading {
-            pane_id: pane.pane_id.clone(),
-            label: kind.label(),
-            state,
-        });
+    for window in &mut grouped {
+        window.agents.sort_by_key(|agent| agent.pane_index);
     }
-    readings
+    grouped
 }
 
 fn state_color(state: AgentState) -> picker::SpanColor {
@@ -390,17 +371,13 @@ fn state_color(state: AgentState) -> picker::SpanColor {
     }
 }
 
-fn candidate_for(
-    window: &Window,
-    readings: &[AgentReading],
-    session_id: &str,
-) -> picker::Candidate {
+fn candidate_for(window: &Window, session_id: &str) -> picker::Candidate {
     let label = window.label.replace(['\t', '\n', '\r'], " ");
     let mut display = format!("{:>2}: {}", window.window_index, label);
     let mut length = display.chars().count();
-    let mut spans = Vec::with_capacity(readings.len());
+    let mut spans = Vec::with_capacity(window.agents.len());
     let mut blocked: Option<String> = None;
-    for reading in readings {
+    for reading in &window.agents {
         let head = format!(" [{}: ", reading.label);
         let state = reading.state.label();
         display.push_str(&head);
@@ -467,7 +444,11 @@ mod tests {
         let session = "019aabbc-1234-7000-8000-123456789abc";
         assert_eq!(
             parse_arguments(["register", "codex"].map(OsString::from).into_iter()).unwrap(),
-            CliCommand::Register(AgentKind::Codex, None)
+            CliCommand::RegisterHook(AgentKind::Codex)
+        );
+        assert_eq!(
+            parse_arguments(["register", "pi"].map(OsString::from).into_iter()).unwrap(),
+            CliCommand::RegisterHook(AgentKind::Pi)
         );
         assert_eq!(
             parse_arguments(
@@ -476,7 +457,7 @@ mod tests {
                     .into_iter()
             )
             .unwrap(),
-            CliCommand::Register(AgentKind::Claude, Some(session.into()))
+            CliCommand::Register(Registration::new(AgentKind::Claude, session.into()).unwrap())
         );
         assert_eq!(
             parse_arguments(["resume"].map(OsString::from).into_iter()).unwrap(),
@@ -598,13 +579,14 @@ mod tests {
             active: false,
             name: "api".into(),
             label: "~/api".to_string(),
-            panes: Vec::new(),
+            agents: Vec::new(),
         }
     }
 
-    fn reading(pane_id: &str, label: &'static str, state: AgentState) -> AgentReading {
+    fn reading(pane_index: u32, label: &'static str, state: AgentState) -> AgentReading {
         AgentReading {
-            pane_id: pane_id.to_string(),
+            pane_id: format!("%{pane_index}"),
+            pane_index,
             label,
             state,
         }
@@ -612,7 +594,7 @@ mod tests {
 
     #[test]
     fn non_agent_window_has_no_groups_and_no_pane_target() {
-        let candidate = candidate_for(&window(), &[], "$0");
+        let candidate = candidate_for(&window(), "$0");
         assert_eq!(candidate.display, "12: ~/api");
         assert_eq!(candidate.window_target, "$0:12");
         assert_eq!(candidate.pane_id, None);
@@ -621,12 +603,13 @@ mod tests {
 
     #[test]
     fn first_blocked_pane_becomes_the_target() {
-        let readings = [
-            reading("%1", "claude", AgentState::Working),
-            reading("%4", "codex", AgentState::Blocked),
-            reading("%6", "claude", AgentState::Blocked),
+        let mut window = window();
+        window.agents = vec![
+            reading(1, "claude", AgentState::Working),
+            reading(4, "codex", AgentState::Blocked),
+            reading(6, "claude", AgentState::Blocked),
         ];
-        let candidate = candidate_for(&window(), &readings, "$0");
+        let candidate = candidate_for(&window, "$0");
         assert_eq!(
             candidate.display,
             "12: ~/api [claude: working] [codex: blocked] [claude: blocked]"
@@ -646,8 +629,8 @@ mod tests {
     fn spans_use_char_indexes_for_a_non_ascii_path() {
         let mut window = window();
         window.label = "~/посткод".to_string();
-        let readings = [reading("%1", "claude", AgentState::Idle)];
-        let candidate = candidate_for(&window, &readings, "$0");
+        window.agents.push(reading(1, "claude", AgentState::Idle));
+        let candidate = candidate_for(&window, "$0");
         let chars: Vec<char> = candidate.display.chars().collect();
         let (range, color) = &candidate.spans[0];
         let word: String = chars[range.start..range.end].iter().collect();
@@ -705,7 +688,7 @@ mod tests {
         assert_eq!(windows[0].window_index, 1);
         assert!(windows[0].active);
         assert_eq!(
-            candidate_for(&windows[0], &[], "$0").display,
+            candidate_for(&windows[0], "$0").display,
             " 1: Fix allocation leak"
         );
         assert_eq!(windows[1].window_index, 2);
@@ -717,11 +700,10 @@ mod tests {
     fn fixed_window_names_preserve_agent_spans_and_blocked_targets() {
         let mut window = window();
         window.label = "Fix\tallocation\nleak\r\u{e9}".into();
-        let candidate = candidate_for(
-            &window,
-            &[reading("%4", "claude", AgentState::Blocked)],
-            "$0",
-        );
+        window
+            .agents
+            .push(reading(4, "claude", AgentState::Blocked));
+        let candidate = candidate_for(&window, "$0");
         assert_eq!(
             candidate.display,
             "12: Fix allocation leak \u{e9} [claude: blocked]"
@@ -745,6 +727,7 @@ mod tests {
             for (pane_index, state) in [AgentState::Working, AgentState::Blocked]
                 .into_iter()
                 .enumerate()
+                .rev()
             {
                 panes.push(PaneReading {
                     pane: Pane {
@@ -768,13 +751,18 @@ mod tests {
         assert_eq!((windows[0].window_index, windows[0].active), (1, false));
         assert_eq!((windows[1].window_index, windows[1].active), (7, true));
         for window in &windows {
-            let candidate = candidate_for(window, &agent_readings(window), "$0");
+            let candidate = candidate_for(window, "$0");
             assert_eq!(
                 candidate.window_target,
                 format!("$0:{}", window.window_index)
             );
-            assert_eq!(candidate.display.matches("[claude: working]").count(), 1);
-            assert_eq!(candidate.display.matches("[claude: blocked]").count(), 1);
+            assert_eq!(
+                candidate.display,
+                format!(
+                    " {}: linked [claude: working] [claude: blocked]",
+                    window.window_index
+                )
+            );
             assert_eq!(candidate.pane_id.as_deref(), Some("%1"));
         }
     }

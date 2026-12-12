@@ -1,5 +1,6 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AgentKind {
+    Agy,
     Claude,
     Codex,
     Kimi,
@@ -13,6 +14,7 @@ pub enum AgentKind {
 impl AgentKind {
     pub fn from_name(name: &str) -> Option<AgentKind> {
         match name {
+            "agy" => Some(AgentKind::Agy),
             "claude" => Some(AgentKind::Claude),
             "codex" => Some(AgentKind::Codex),
             "kimi" => Some(AgentKind::Kimi),
@@ -28,6 +30,7 @@ impl AgentKind {
 
     pub fn label(self) -> &'static str {
         match self {
+            AgentKind::Agy => "agy",
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
             AgentKind::Kimi => "kimi",
@@ -56,8 +59,10 @@ impl AgentKind {
         if !is_version_shaped(basename) {
             return None;
         }
-        components
-            .find_map(|name| AgentKind::from_name(name).filter(|kind| *kind != AgentKind::Muse))
+        components.find_map(|name| {
+            AgentKind::from_name(name)
+                .filter(|kind| !matches!(kind, AgentKind::Muse | AgentKind::Agy))
+        })
     }
 }
 
@@ -104,6 +109,18 @@ fn is_version_shaped(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_matches_the_exact_executable_name() {
+        assert_eq!(AgentKind::from_name("agy"), Some(AgentKind::Agy));
+        assert_eq!(
+            AgentKind::from_path("/usr/local/bin/agy"),
+            Some(AgentKind::Agy)
+        );
+        assert_eq!(AgentKind::Agy.label(), "agy");
+        assert_eq!(AgentKind::from_name("agy-helper"), None);
+        assert_eq!(AgentKind::from_path("/opt/agy/versions/1.5.29"), None);
+    }
 
     #[test]
     fn from_name_matches_only_known_agents() {

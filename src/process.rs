@@ -17,19 +17,16 @@ pub struct AgentProcess {
     pub started: u64,
 }
 
-pub fn classify_panes(pane_pids: &HashSet<u32>) -> HashMap<u32, AgentKind> {
-    pane_agents(pane_pids)
-        .into_iter()
-        .map(|(pane, agent)| (pane, agent.kind))
-        .collect()
+pub fn classify_panes(pane_pids: &HashSet<u32>) -> HashMap<u32, AgentProcess> {
+    pane_agents_and_parents(pane_pids, true).0
 }
 
 pub fn pane_agents(pane_pids: &HashSet<u32>) -> HashMap<u32, AgentProcess> {
-    pane_agents_and_parents(pane_pids).0
+    pane_agents_and_parents(pane_pids, false).0
 }
 
 pub fn pane_hook_agent(pane_pid: u32) -> Option<AgentProcess> {
-    let (owners, parent) = pane_agents_and_parents(&HashSet::from([pane_pid]));
+    let (owners, parent) = pane_agents_and_parents(&HashSet::from([pane_pid]), false);
     let agent = *owners.get(&pane_pid)?;
     climb_to_pane(std::process::id(), &HashSet::from([agent.pid]), |pid| {
         let process = parent.get(&pid)?;
@@ -39,7 +36,10 @@ pub fn pane_hook_agent(pane_pid: u32) -> Option<AgentProcess> {
     Some(agent)
 }
 
-fn pane_agents_and_parents(pane_pids: &HashSet<u32>) -> (HashMap<u32, AgentProcess>, Parent) {
+fn pane_agents_and_parents(
+    pane_pids: &HashSet<u32>,
+    include_agy: bool,
+) -> (HashMap<u32, AgentProcess>, Parent) {
     let mut parent: Parent = HashMap::with_capacity(256);
     let mut agents: Agents = Vec::new();
     collect_processes(&mut parent, &mut agents);
@@ -47,6 +47,9 @@ fn pane_agents_and_parents(pane_pids: &HashSet<u32>) -> (HashMap<u32, AgentProce
     agents.sort_unstable_by_key(|agent| agent.pid);
     let mut owners = HashMap::new();
     for agent in agents {
+        if agent.kind == AgentKind::Agy && !include_agy {
+            continue;
+        }
         if let Some(pane_pid) = climb_to_pane(agent.pid, pane_pids, |pid| {
             parent.get(&pid).map(|process| process.pid)
         }) {
