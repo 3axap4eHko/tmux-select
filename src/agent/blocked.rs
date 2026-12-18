@@ -9,6 +9,28 @@ pub(super) fn codex(lines: &[&str]) -> bool {
         line.contains("to submit answer")
             || line.contains("to submit all")
             || (line.contains("to confirm or") && line.contains("to cancel"))
+    }) || lines.windows(2).any(|rows| {
+        let [summary, hint] = rows else { return false };
+        let Some((count, label)) = summary
+            .strip_prefix("  ? ")
+            .and_then(|row| row.split_once(' '))
+        else {
+            return false;
+        };
+        let label = label
+            .split_once(" \u{b7} ")
+            .map_or(label, |(label, _)| label);
+        let Ok(count) = count.parse::<usize>() else {
+            return false;
+        };
+        let expected = if count == 1 { "question" } else { "questions" };
+        count > 0
+            && label.trim_end() == expected
+            && hint
+                .trim_end()
+                .strip_prefix("    ")
+                .and_then(|hint| hint.strip_suffix(" to answer"))
+                .is_some_and(|key| !key.trim().is_empty())
     }) || has_menu_options(
         lines,
         "Keep current model",
@@ -193,6 +215,38 @@ mod tests {
                 AgentState::Blocked,
                 "{footer}"
             );
+        }
+    }
+
+    #[test]
+    fn codex_queued_question_is_blocked_below_the_activity_line() {
+        let status = "\u{2022} Tuning long-path routing (10m 39s \u{2022} esc to interrupt) \u{b7} 5 background terminals running \u{b7} /ps to view \u{b7} /stop to close";
+        let question = concat!(
+            "\u{2022} Queued follow-up inputs\n",
+            "  ? 1 question\n",
+            "    shift+\u{2190} to answer\n",
+        );
+        let composer = "\u{203a} Draft line 1\n  Draft line 2\n  Draft line 3\n  Model \u{b7} ./project\n  ? for shortcuts\n";
+        let screen = format!("{status}\n\n{question}\n{composer}");
+        assert_eq!(match_state(AgentKind::Codex, &screen), AgentState::Blocked);
+        assert_eq!(
+            match_state(AgentKind::Codex, &format!("{status}\n\n{question}")),
+            AgentState::Blocked
+        );
+    }
+
+    #[test]
+    fn codex_queued_question_requires_a_count_and_an_answer_hint() {
+        let screen = "  ? 2 questions \u{b7} 15s\n    alt+\u{2191} to answer\n\n\u{203a} \n";
+        assert_eq!(match_state(AgentKind::Codex, screen), AgentState::Blocked);
+        for screen in [
+            "  ? 1 question\n",
+            "  ? 0 questions\n    shift+\u{2190} to answer\n",
+            "  ? Which path?\n    shift+\u{2190} to answer\n",
+            "  ? 1 question\n    shift+\u{2190} edit last queued message\n",
+            "\u{2022} Queued follow-up inputs\n  \u{21b3} Review this\n    shift+\u{2190} edit last queued message\n",
+        ] {
+            assert_eq!(match_state(AgentKind::Codex, screen), AgentState::Idle);
         }
     }
 
